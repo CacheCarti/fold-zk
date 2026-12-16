@@ -19,42 +19,55 @@ from fold_zk import (
 )
 
 
-def z3_check_uniqueness(circuit: R1CSCircuit, timeout_ms: int = 10000) -> Dict[str, Any]:
-  """Standard SMT uniqueness encoding: does there exist W1 != W2 with same inputs?"""
-  try:
-    import z3
-  except ImportError:
-    return {"status": "no_z3", "time_seconds": 0.0}
-
-  t0 = time.perf_counter()
-  p = circuit.prime
+def _z3_worker(constraints, n_wires, prime, inputs, q):
+  import z3
   s = z3.Solver()
-  s.set("timeout", timeout_ms)
-
-  inputs = set(circuit.all_input_wires())
-  w1 = [z3.Int("1") if i == 0 else z3.Int(f"w1_{i}") for i in range(circuit.n_wires)]
-  w2 = [z3.Int("1") if i == 0 else (w1[i] if i in inputs else z3.Int(f"w2_{i}")) for i in range(circuit.n_wires)]
-
+  s.set("timeout", 5000)
+  w1 = [z3.IntVal(1) if i == 0 else z3.Int(f"w1_{i}") for i in range(n_wires)]
+  w2 = [z3.IntVal(1) if i == 0 else (w1[i] if i in inputs else z3.Int(f"w2_{i}")) for i in range(n_wires)]
   s.add(w1[0] == 1)
-  for i in range(1, circuit.n_wires):
-    s.add(w1[i] >= 0, w1[i] < p)
+  for i in range(1, n_wires):
+    s.add(w1[i] >= 0, w1[i] < prime)
     if i not in inputs:
-      s.add(w2[i] >= 0, w2[i] < p)
+      s.add(w2[i] >= 0, w2[i] < prime)
 
-  def _lc_z3(lc: Dict[int, int], vec: List[Any]) -> Any:
+  def _lc_z3(lc, vec):
     terms = [coeff * vec[wid] for wid, coeff in lc.items() if coeff != 0]
     return z3.Sum(terms) if terms else z3.IntVal(0)
 
-  for A, B, C in circuit.constraints:
-    s.add((_lc_z3(A, w1) * _lc_z3(B, w1) - _lc_z3(C, w1)) % p == 0)
-    s.add((_lc_z3(A, w2) * _lc_z3(B, w2) - _lc_z3(C, w2)) % p == 0)
+  for A, B, C in constraints:
+    s.add((_lc_z3(A, w1) * _lc_z3(B, w1) - _lc_z3(C, w1)) % prime == 0)
+    s.add((_lc_z3(A, w2) * _lc_z3(B, w2) - _lc_z3(C, w2)) % prime == 0)
 
-  non_in = [i for i in range(1, circuit.n_wires) if i not in inputs]
+  non_in = [i for i in range(1, n_wires) if i not in inputs]
   s.add(z3.Or([w1[i] != w2[i] for i in non_in]))
+  q.put(str(s.check()))
 
-  res = s.check()
+
+def z3_check_uniqueness(circuit: R1CSCircuit, timeout_ms: int = 5000) -> Dict[str, Any]:
+  """Standard SMT uniqueness encoding: does there exist W1 != W2 with same inputs?"""
+  try:
+    import z3  # noqa: F401
+  except ImportError:
+    return {"status": "no_z3", "time_seconds": 0.0}
+
+  import multiprocessing as mp
+  t0 = time.perf_counter()
+  ctx = mp.get_context("spawn")
+  q = ctx.Queue()
+  proc = ctx.Process(
+      target=_z3_worker,
+      args=(circuit.constraints, circuit.n_wires, circuit.prime, set(circuit.all_input_wires()), q),
+  )
+  proc.start()
+  proc.join(timeout_ms / 1000.0)
   dt = time.perf_counter() - t0
-  return {"status": str(res), "time_seconds": dt}
+  if proc.is_alive():
+    proc.terminate()
+    proc.join()
+    return {"status": "TIMEOUT", "time_seconds": timeout_ms / 1000.0}
+  status = q.get() if not q.empty() else "error"
+  return {"status": status, "time_seconds": dt}
 
 
 def run_benchmarks() -> None:
@@ -69,7 +82,7 @@ def run_benchmarks() -> None:
   ]
 
   print("=" * 92)
-  print(f"{'Circuit':<28} | {'Cons':>5} | {'Wires':>5} | {'fold-zk':<18} | {'Z3 SMT (10s cap)':<20}")
+  print(f"{'Circuit':<28} | {'Cons':>5} | {'Wires':>5} | {'fold-zk':<18} | {'Z3 SMT (3s cap)':<20}")
   print("-" * 92)
 
   for name, circ, expected_sound in cases:
@@ -79,9 +92,9 @@ def run_benchmarks() -> None:
     if not f_ok:
       f_tag += " [ERR]"
 
-    z_res = z3_check_uniqueness(circ, timeout_ms=10000)
+    z_res = z3_check_uniqueness(circ, timeout_ms=3000)
     z_tag = f"{z_res['status']} {z_res['time_seconds']*1000:.1f}ms"
-    print(f"{name:<28} | {circ.m_constraints:>5} | {circ.n_wires:>5} | {f_tag:<18} | {z_tag:<20}")
+    print(f"{name:<28} | {circ.m_constraints:>5} | {circ.n_wires:>5} | {f_tag:<18} | {z_tag:<20}", flush=True)
 
   print("=" * 92)
 
