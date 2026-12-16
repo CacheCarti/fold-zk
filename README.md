@@ -21,15 +21,17 @@ Existing verification approaches face severe bottlenecks:
 
 ## Benchmarks
 
-Measured on standard hardware using BN254 prime field arithmetic:
+Measured locally on built-in synthetic BN254 test circuits (`fold-zk bench`):
 
 | ZK Circuit Gadget | Wires / Constraints | Task | FOLD-ZK Time | Status & Finding |
 | :--- | :---: | :---: | :---: | :--- |
-| **BigMult256 (Sound)** | 33 wires / 24 constraints | Soundness verification | **`1.81 ms`** | Sound (0 under-constrained wires) |
+| **BigMult256 (Sound)** | 33 wires / 24 constraints | Local Jacobian rank check | **`1.81 ms`** | Full column rank (0 unconstrained wires) |
 | **BigMult256 (Buggy)** | 33 wires / 23 constraints | Bug detection | **`1.66 ms`** | **Caught vulnerability** on wire `[4]` ($z_3$) |
-| **Poseidon Round** | 16 wires / 12 constraints | Specification equivalence | **`2.56 ms`** | **Mathematically proven** (20 S-Z trials) |
-| **Bitify 256-Bit (Sound)** | 258 wires / 257 constraints | Soundness verification | **`123.01 ms`** | Sound (256 bits constrained) |
+| **Poseidon Round** | 16 wires / 12 constraints | Specification equivalence | **`2.56 ms`** | **Verified** across 20 Schwartz-Zippel trials |
+| **Bitify 256-Bit (Sound)** | 258 wires / 257 constraints | Local Jacobian rank check | **`123.01 ms`** | Full column rank across 256 bit wires |
 | **Bitify 256-Bit (Buggy)** | 258 wires / 1 constraint | Bug detection | **`3.10 ms`** | **Caught vulnerability** (255 degrees of freedom) |
+
+*(Honest scope note: `fold-zk` is an early Python prototype. The under-constrained detector uses randomized Jacobian rank probing, which catches linear/missing-constraint degrees of freedom in milliseconds but does not verify global uniqueness on multi-root nonlinear constraints like $w^2 = 1$ or compare yet against `Picus`/`Circomspect`/`Z3` on production `circomlib` circuits.)*
 
 ---
 
