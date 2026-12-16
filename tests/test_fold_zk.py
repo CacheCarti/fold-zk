@@ -100,3 +100,85 @@ def test_bitify_underconstrained_detection():
   res = find_underconstrained_signals(c_bit_bug)
   assert res["sound"] is False
   assert res["degrees_of_freedom"] > 0
+
+
+
+def test_multi_root_nonlinear_bug_and_counterexample():
+  from fold_zk import build_multi_root_bug, verify_witness
+  c = build_multi_root_bug()
+  res = find_underconstrained_signals(c)
+  assert res["sound"] is False
+  assert res["multi_root_bug"] is True
+  assert res["counterexample"] is not None
+  w1, w2 = res["counterexample"]
+  assert w1 != w2
+  assert verify_witness(c, w1) and verify_witness(c, w2)
+  assert w1[2] == w2[2] and w1[1] != w2[1]
+
+
+def test_is_zero_bug_counterexample():
+  from fold_zk import build_is_zero, verify_witness
+  c_bug = build_is_zero(buggy=True)
+  res = find_underconstrained_signals(c_bug)
+  assert res["sound"] is False
+  assert 1 in res["underconstrained_wires"]
+  assert res["counterexample"] is not None
+  w1, w2 = res["counterexample"]
+  assert w1 != w2 and verify_witness(c_bug, w1) and verify_witness(c_bug, w2)
+  assert w1[2] == w2[2] and w1[1] != w2[1]
+
+
+def test_poseidon_65_rounds_full():
+  from fold_zk import build_poseidon_full
+  c_full = build_poseidon_full(n_inputs=3, n_full=8, n_partial=57)
+  res = find_underconstrained_signals(c_full)
+  assert res["on_variety"] is True
+  assert res["sound"] is True
+
+  def full_spec(inputs):
+    p = c_full.prime
+    st = [inputs[4], inputs[5], inputs[6]]
+    for r in range(65):
+      is_full = (r < 4) or (r >= 61)
+      sb = []
+      for i in range(3):
+        if is_full or i == 0:
+          sb.append(pow(st[i] + 1000 + r * 17 + i, 5, p))
+        else:
+          sb.append(st[i])
+      st = [sum(((i + 1) * (j + 2) + 1) * sb[j] for j in range(3)) % p for i in range(3)]
+    return {1: st[0], 2: st[1], 3: st[2]}
+
+  eq = verify_circuit_equivalence(c_full, full_spec, n_random_tests=10)
+  assert eq["proven"] is True
+
+
+def test_flint_exact_symbolic_equivalence():
+  from fold_zk import verify_circuit_symbolic_flint
+  c_pos = build_poseidon_round(n_inputs=3, inject_underconstrained=False)
+
+  def pos_spec_mp(wire_mp, ctx):
+    sbox = [wire_mp[4 + i] ** 5 for i in range(3)]
+    outs = {}
+    for i in range(3):
+      val = ctx.constant(101 + i)
+      for j in range(3):
+        val = val + ctx.constant((i + 1) * (j + 2)) * sbox[j]
+      outs[1 + i] = val
+    return outs
+
+  res = verify_circuit_symbolic_flint(c_pos, pos_spec_mp)
+  assert res["proven"] is True
+  assert res["exact_symbolic"] is True
+  assert res["backend"] == "flint_fmpz_mod_mpoly"
+
+
+def test_bigmult_carried_bug():
+  from fold_zk import build_bigmult_carried, verify_witness
+  c_bug = build_bigmult_carried(n_limbs=4, limb_bits=64, inject_bug=True)
+  res = find_underconstrained_signals(c_bug)
+  assert res["sound"] is False
+  assert 2 in res["underconstrained_wires"]
+  assert res["counterexample"] is not None
+  w1, w2 = res["counterexample"]
+  assert verify_witness(c_bug, w1) and verify_witness(c_bug, w2)

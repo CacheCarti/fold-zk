@@ -141,3 +141,177 @@ def build_bitify(n_bits: int = 256, omit_boolean_check: bool = False) -> R1CSCir
       n_prv_in=0,
       constraints=constraints,
   )
+
+
+def build_poseidon_full(
+    n_inputs: int = 3,
+    n_full: int = 8,
+    n_partial: int = 57,
+) -> R1CSCircuit:
+  """Construct a full circomlib-scale Poseidon hash permutation (8 full + 57 partial rounds)."""
+  n = n_inputs
+  # Wire 0 = 1, 1..n = outputs, (n+1)..(2n) = inputs
+  next_w = 1 + 2 * n
+  state = [1 + n + i for i in range(n)]
+  constraints: List[Constraint] = []
+  total_rounds = n_full + n_partial
+  half_f = n_full // 2
+
+  for r in range(total_rounds):
+    is_full = (r < half_f) or (r >= half_f + n_partial)
+    next_sbox: List[int] = []
+    for i in range(n):
+      if is_full or i == 0:
+        # (state[i] + rc)^5
+        rc = 1000 + r * 17 + i
+        sq_w = next_w; qd_w = next_w + 1; sbox_w = next_w + 2
+        next_w += 3
+        constraints.append(({state[i]: 1, 0: rc}, {state[i]: 1, 0: rc}, {sq_w: 1}))
+        constraints.append(({sq_w: 1}, {sq_w: 1}, {qd_w: 1}))
+        constraints.append(({qd_w: 1}, {state[i]: 1, 0: rc}, {sbox_w: 1}))
+        next_sbox.append(sbox_w)
+      else:
+        next_sbox.append(state[i])
+
+    # MDS linear mixing into next state (on final round write directly to output wires 1..n)
+    new_state: List[int] = []
+    for i in range(n):
+      if r == total_rounds - 1:
+        out_w = 1 + i
+      else:
+        out_w = next_w
+        next_w += 1
+      lc_mds: LinearComb = {}
+      for j in range(n):
+        coeff = (i + 1) * (j + 2) + 1
+        w_j = next_sbox[j]
+        lc_mds[w_j] = (lc_mds.get(w_j, 0) + coeff) % BN254_PRIME
+      constraints.append(({0: 1}, lc_mds, {out_w: 1}))
+      new_state.append(out_w)
+    state = new_state
+
+  return R1CSCircuit(
+      prime=BN254_PRIME,
+      field_size=32,
+      n_wires=next_w,
+      n_pub_out=n,
+      n_pub_in=n,
+      n_prv_in=0,
+      constraints=constraints,
+  )
+
+
+def build_is_zero(buggy: bool = False) -> R1CSCircuit:
+  """Construct circomlib IsZero gadget: out = (in == 0 ? 1 : 0)."""
+  # Wire 0 = 1, Wire 1 = out, Wire 2 = in, Wire 3 = inv
+  constraints: List[Constraint] = [
+      ({2: 1}, {3: 1}, {0: 1, 1: BN254_PRIME - 1}),  # in * inv = 1 - out
+  ]
+  if not buggy:
+    constraints.append(({2: 1}, {1: 1}, {}))  # in * out = 0
+  return R1CSCircuit(
+      prime=BN254_PRIME,
+      field_size=32,
+      n_wires=4,
+      n_pub_out=1,
+      n_pub_in=1,
+      n_prv_in=0,
+      constraints=constraints,
+  )
+
+
+def build_multi_root_bug() -> R1CSCircuit:
+  """Classic nonlinear multi-root bug: (w - 1)(w + 1) = 0 -> w^2 = 1 (full-rank Jacobian at w=1, yet w=±1!)."""
+  # Wire 0 = 1, Wire 1 = out, Wire 2 = in (unused dummy), Wire 3 = w
+  constraints: List[Constraint] = [
+      ({3: 1}, {3: 1}, {0: 1}),       # w^2 = 1
+      ({0: 1}, {3: 1}, {1: 1}),       # out = w
+      ({2: 1}, {0: 0}, {}),           # touch input wire 2 cleanly
+  ]
+  return R1CSCircuit(
+      prime=BN254_PRIME,
+      field_size=32,
+      n_wires=4,
+      n_pub_out=1,
+      n_pub_in=1,
+      n_prv_in=0,
+      constraints=constraints,
+  )
+
+
+def build_bigmult_carried(
+    n_limbs: int = 4,
+    limb_bits: int = 64,
+    inject_bug: bool = False,
+) -> R1CSCircuit:
+  """Construct a carried 256-bit BigMult circuit with limb carry decomposition & boolean range checks."""
+  # Wire 0 = 1
+  # 1..(2*n_limbs) = output limbs z_0..z_{2n-1}
+  # (2n+1)..(3n) = inputs a_0..a_{n-1}
+  # (3n+1)..(4n) = inputs b_0..b_{n-1}
+  n_out = 2 * n_limbs
+  a_start = 1 + n_out
+  b_start = a_start + n_limbs
+  next_w = b_start + n_limbs
+  constraints: List[Constraint] = []
+
+  # Partial products p[i,j] = a[i] * b[j]
+  p_w: Dict[Tuple[int, int], int] = {}
+  for i in range(n_limbs):
+    for j in range(n_limbs):
+      w = next_w
+      next_w += 1
+      p_w[(i, j)] = w
+      constraints.append(({a_start + i: 1}, {b_start + j: 1}, {w: 1}))
+
+  # Column sums + carry propagation with boolean range checks on carries
+  prev_carry: Optional[int] = None
+  base = 1 << limb_bits
+  for k in range(n_out):
+    col_lc: LinearComb = {}
+    for i in range(n_limbs):
+      j = k - i
+      if 0 <= j < n_limbs:
+        col_lc[p_w[(i, j)]] = 1
+    if prev_carry is not None:
+      col_lc[prev_carry] = 1
+
+    z_k = 1 + k
+    if k == n_out - 1:
+      # Final limb takes carry directly
+      constraints.append(({0: 1}, col_lc, {z_k: 1}))
+    else:
+      carry_k = next_w
+      next_w += 1
+      # col_sum = z_k + base * carry_k
+      if not (inject_bug and k == 1):
+        constraints.append(({0: 1}, col_lc, {z_k: 1, carry_k: base}))
+      # Range check z_k in [0, 2^limb_bits) via limb_bits boolean bits
+      if not (inject_bug and k == 1):
+        z_sum_lc: LinearComb = {}
+        for bit in range(limb_bits):
+          zw = next_w
+          next_w += 1
+          z_sum_lc[zw] = 1 << bit
+          constraints.append(({zw: 1}, {zw: 1}, {zw: 1}))
+        constraints.append(({0: 1}, z_sum_lc, {z_k: 1}))
+      # Range check carry_k in [0, 2^4) via 4 boolean bits
+      c_sum_lc: LinearComb = {}
+      for bit in range(4):
+        bw = next_w
+        next_w += 1
+        c_sum_lc[bw] = 1 << bit
+        constraints.append(({bw: 1}, {bw: 1}, {bw: 1}))
+      constraints.append(({0: 1}, c_sum_lc, {carry_k: 1}))
+      prev_carry = carry_k
+
+  return R1CSCircuit(
+      prime=BN254_PRIME,
+      field_size=32,
+      n_wires=next_w,
+      n_pub_out=n_out,
+      n_pub_in=2 * n_limbs,
+      n_prv_in=0,
+      constraints=constraints,
+  )
+

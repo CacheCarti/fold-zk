@@ -9,7 +9,7 @@ from collections import defaultdict
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from .field import BN254_PRIME, f_add, f_div, f_inv, f_mul, f_neg, f_sub
+from .field import BN254_PRIME, HAS_FLINT, f_add, f_div, f_inv, f_mul, f_neg, f_sub
 from .r1cs_parser import Constraint, LinearComb, R1CSCircuit
 
 
@@ -160,46 +160,117 @@ def solve_for_wire_in_constraint(
   return None
 
 
+def extract_topological_defs(
+    circuit: R1CSCircuit,
+) -> Tuple[List[int], Dict[int, FpSparsePoly]]:
+  """Extract wire definitions in true topological dependency order (inputs -> outputs)."""
+  p = circuit.prime
+  inputs = set(circuit.all_input_wires())
+  outputs = set(circuit.output_wires())
+  target_wires = outputs | set(circuit.internal_witness_wires())
+  known: Set[int] = {0} | inputs
+
+  wire_defs: Dict[int, FpSparsePoly] = {}
+  peel_order: List[int] = []
+  remaining = list(enumerate(circuit.constraints))
+
+  while remaining:
+    progressed = False
+    next_rem = []
+    for c_idx, c in remaining:
+      all_w = set(c[0].keys()) | set(c[1].keys()) | set(c[2].keys())
+      unknown_targets = [w for w in all_w if w in target_wires and w not in known]
+      if len(unknown_targets) == 1:
+        w = unknown_targets[0]
+        poly = solve_for_wire_in_constraint(c, w, p)
+        if poly is not None:
+          wire_defs[w] = poly
+          peel_order.append(w)
+          known.add(w)
+          progressed = True
+          continue
+      next_rem.append((c_idx, c))
+    remaining = next_rem
+    if not progressed:
+      break
+
+  # Fallback for any coupled/remaining constraints
+  for _, c in remaining:
+    all_w = (set(c[0].keys()) | set(c[1].keys()) | set(c[2].keys())) & target_wires
+    for w in sorted(all_w, key=lambda x: (x in outputs, x), reverse=True):
+      if w in wire_defs:
+        continue
+      poly = solve_for_wire_in_constraint(c, w, p)
+      if poly is not None:
+        wire_defs[w] = poly
+        peel_order.append(w)
+        break
+
+  return peel_order, wire_defs
+
+
+def verify_circuit_symbolic_flint(
+    circuit: R1CSCircuit,
+    spec_poly_fn: Callable[[Dict[int, Any], Any], Dict[int, Any]],
+) -> Dict[str, Any]:
+  """Prove exact symbolic equality out_w(inputs) == spec(inputs) in FLINT fmpz_mod_mpoly over F_p."""
+  if not HAS_FLINT:
+    raise RuntimeError("python-flint is required for exact symbolic fmpz_mod_mpoly verification.")
+  import flint
+
+  t0 = time.perf_counter()
+  p = circuit.prime
+  inputs = circuit.all_input_wires()
+  outputs = circuit.output_wires()
+  peel_order, wire_defs = extract_topological_defs(circuit)
+
+  ctx = flint.fmpz_mod_mpoly_ctx.get(tuple(f"x{w}" for w in inputs), p, "degrevlex")
+  gens = ctx.gens()
+  wire_mp: Dict[int, Any] = {0: ctx.constant(1)}
+  for idx, w in enumerate(inputs):
+    wire_mp[w] = gens[idx]
+
+  def _sparse_to_mp(sp_poly: FpSparsePoly) -> Any:
+    acc = ctx.constant(0)
+    for m, coeff in sp_poly.terms.items():
+      term = ctx.constant(coeff)
+      for v in m:
+        term = term * wire_mp[v]
+      acc = acc + term
+    return acc
+
+  for w in peel_order:
+    wire_mp[w] = _sparse_to_mp(wire_defs[w])
+
+  spec_mps = spec_poly_fn(wire_mp, ctx)
+  proven = True
+  for out_w in outputs:
+    diff = wire_mp[out_w] - spec_mps[out_w]
+    if not diff.is_zero():
+      proven = False
+      break
+
+  return {
+      "proven": proven,
+      "exact_symbolic": True,
+      "backend": "flint_fmpz_mod_mpoly",
+      "n_peeled_wires": len(wire_defs),
+      "time_seconds": time.perf_counter() - t0,
+  }
+
+
 def verify_circuit_equivalence(
     circuit: R1CSCircuit,
     spec_func: Callable[[Dict[int, int]], Dict[int, int]],
     n_random_tests: int = 20,
     seed: int = 2026,
 ) -> Dict[str, Any]:
-  """Verify that circuit public outputs mathematically equal spec_func(inputs) mod p.
-
-  Uses FOLD reverse-topological witness DAG cone peeling + Schwartz-Zippel F_p identity testing.
-  """
+  """Verify that circuit public outputs equal spec_func(inputs) mod p via FOLD DAG peeling."""
   t0 = time.perf_counter()
   p = circuit.prime
   inputs = circuit.all_input_wires()
   outputs = circuit.output_wires()
-  target_wires = set(outputs) | set(circuit.internal_witness_wires())
-
-  wire_defs: Dict[int, FpSparsePoly] = {}
-  wire_constraint_idx: Dict[int, int] = {}
-
-  for c_idx, c in enumerate(circuit.constraints):
-    all_wires_in_c = (set(c[0].keys()) | set(c[1].keys()) | set(c[2].keys())) & target_wires
-    cand_wires = sorted(all_wires_in_c, key=lambda w: (w in outputs, w), reverse=True)
-    for w in cand_wires:
-      if w in wire_defs:
-        continue
-      poly = solve_for_wire_in_constraint(c, w, p)
-      if poly is not None:
-        wire_defs[w] = poly
-        wire_constraint_idx[w] = c_idx
-        break
-
-  peeled_outputs: Dict[int, FpSparsePoly] = {}
-  for out_w in outputs:
-    cur_poly = wire_defs.get(out_w, FpSparsePoly.var(out_w, p))
-    for w in sorted(wire_defs.keys(), reverse=True):
-      if w in outputs and w == out_w:
-        continue
-      if any(w in m for m in cur_poly.terms):
-        cur_poly = cur_poly.subst_var(w, wire_defs[w])
-    peeled_outputs[out_w] = cur_poly
+  peel_order, wire_defs = extract_topological_defs(circuit)
 
   import random
   rng = random.Random(seed)
@@ -208,9 +279,13 @@ def verify_circuit_equivalence(
 
   for test_idx in range(n_random_tests):
     test_env: Dict[int, int] = {w: rng.randint(0, p - 1) for w in inputs}
+    wire_vals = dict(test_env)
+    wire_vals[0] = 1
+    for w in peel_order:
+      wire_vals[w] = wire_defs[w].eval(wire_vals)
     expected_outs = spec_func(test_env)
     for out_w in outputs:
-      actual_val = peeled_outputs[out_w].eval(test_env)
+      actual_val = wire_vals.get(out_w, 0) % p
       exp_val = expected_outs[out_w] % p
       if actual_val != exp_val:
         all_matched = False
